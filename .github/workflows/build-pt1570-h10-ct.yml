@@ -1,0 +1,480 @@
+# SPDX-License-Identifier: MIT
+#
+# 云编译：Youhua PT1570-H10-CT 2.5G（RTL9617C / Wi-Fi 6）
+#
+# 仅手动触发：Actions -> "Build PT1570-H10-CT Firmware" -> Run workflow
+#   （可在右侧选择要编译的分支，例如 feat/rtl9617c-pt1570-h10-ct）
+#
+# 构建时自动完成：
+#   * 用 configs/pt1570-h10-ct.config 生成 .config（target/device + 预装包清单
+#     —— 平台应用 pon/pe/qos-v2、中文语言包、排障工具都在该 config 文件里）
+#   * 从上游 monorepo 拉取 Vantage 主题包（luci-theme-vantage / luci-app-vantage）并选入镜像
+#   * 写入首启 uci-defaults，把 Vantage 设为默认主题 + zh_cn
+#   * 一并产出 Vantage zh-cn 语言包 .apk
+#
+# 产物（Actions 运行页的 Artifacts；手动 Run 且勾选“发布固件”时创建 Release）：
+#   immortalwrt-rtl9617c-pt1570-h10-ct-sysupgrade-<时间戳>.itb
+#   immortalwrt-rtl9617c-pt1570-h10-ct-recovery-<时间戳>.itb
+#   SHA256SUMS、profiles.json、*.manifest
+#
+# 说明：
+#   * 首次冷编译约 2.5~4 小时（ubuntu-24.04 4 核）；之后有 build cache 约 40~90 分钟。
+#   * 设备包里的 rtl9617c-pon-control 需要 Rust cargo + aarch64-unknown-linux-musl
+#     target，工作流会自动安装 rustup 并添加该 target。
+
+name: Build PT1570-H10-CT Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_release:
+        description: '发布固件到 GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+      cache_mode:
+        description: '编译缓存模式'
+        required: false
+        default: '使用缓存'
+        type: choice
+        options:
+          - '使用缓存'
+          - '重新编译'
+          - '不使用缓存'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CCACHE_COMPILERCHECK: '%compiler% -dumpmachine; %compiler% -dumpversion'
+  CCACHE_MAXSIZE: 4G
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  BUILD_CACHE_PREFIX: pt1570-h10-ct
+
+jobs:
+  build:
+    name: Build PT1570-H10-CT (${{ github.ref_name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: write
+      actions: write
+    outputs:
+      cache_prefix: ${{ steps.cache-meta.outputs.prefix }}
+      cache_key: ${{ steps.cache-meta.outputs.key }}
+      stamp: ${{ steps.collect.outputs.stamp }}
+
+    steps:
+      # 直接 git clone 取当前运行所选分支，避免 actions/checkout 对特殊对象格式的兼容问题。
+      - name: Checkout (git clone)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git log --oneline -3
+
+      - name: Compute build cache key
+        id: cache-meta
+        run: |
+          echo "prefix=${BUILD_CACHE_PREFIX}" >> "$GITHUB_OUTPUT"
+          echo "key=${BUILD_CACHE_PREFIX}-${{ github.sha }}-${{ hashFiles('configs/pt1570-h10-ct.config', 'feeds.conf.default', 'target/linux/rtl9617c/image/Makefile') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Show runner
+        run: |
+          echo "系统: $(uname -a)"
+          echo "CPU: $(nproc) 核"
+          free -h
+          df -h /
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache /usr/local/.ghcup /opt/az /usr/share/swift 2>/dev/null || true
+          sudo docker image prune --all --force 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          for attempt in 1 2 3; do
+            sudo apt-get update -o Acquire::Retries=5 && \
+            sudo apt-get install -y --no-install-recommends --fix-missing -o Acquire::Retries=5 \
+              asciidoc autoconf automake autopoint binutils bison build-essential \
+              bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves flex gawk \
+              gettext git g++-multilib gcc-multilib gperf help2man intltool \
+              libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+              libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+              libtool libyaml-dev lld llvm ninja-build p7zip-full pahole patch pkgconf \
+              python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+              qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+              uglifyjs unzip wget xmlto xxd zlib1g-dev zstd && exit 0
+            echo "apt-get attempt ${attempt} failed, retrying..." >&2
+            sleep 5
+          done
+          exit 1
+
+      - name: Install Rust toolchain
+        run: |
+          # rtl9617c-pon-control 用 host cargo 交叉编译 OMCI 静态库，
+          # Makefile 会从 ~/.cargo/bin 或 PATH 中查找 cargo。
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain stable
+          source "$HOME/.cargo/env"
+          rustup target add aarch64-unknown-linux-musl
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo --version
+          rustc --version
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      # Vantage 主题不在 immortalwrt/luci 里：从上游 monorepo 提取两个包到 package/。
+      - name: Fetch Vantage theme
+        run: |
+          rm -rf /tmp/vantage-src
+          git clone --depth 1 https://github.com/anothaDev/luci-theme-vantage.git /tmp/vantage-src
+          mkdir -p package/luci-theme-vantage package/luci-app-vantage
+          cp -a /tmp/vantage-src/luci-theme-vantage/. package/luci-theme-vantage/
+          cp -a /tmp/vantage-src/luci-app-vantage/. package/luci-app-vantage/
+          rm -rf /tmp/vantage-src
+          grep -q 'PKG_NAME:=luci-theme-vantage' package/luci-theme-vantage/Makefile
+          grep -q 'PKG_NAME:=luci-app-vantage' package/luci-app-vantage/Makefile
+          echo "Vantage theme staged: $(grep -m1 PKG_VERSION package/luci-theme-vantage/Makefile)"
+
+      - name: Apply feed LuCI patches (optional)
+        run: |
+          if [ -x ./feeds/rtl9617c/apply-luci-patches.sh ]; then
+            ./feeds/rtl9617c/apply-luci-patches.sh ||
+              echo "WARNING: apply-luci-patches.sh failed, continuing"
+          else
+            echo "no apply-luci-patches.sh in rtl9617c feed, skipping"
+          fi
+
+      - name: Restore build cache
+        id: cache-restore
+        if: (github.event.inputs.cache_mode || '使用缓存') != '不使用缓存'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .ccache
+            staging_dir/host*
+            staging_dir/tool*
+          key: ${{ steps.cache-meta.outputs.key }}
+          restore-keys: |
+            ${{ env.BUILD_CACHE_PREFIX }}-
+
+      - name: Prepare restored cache
+        if: (github.event.inputs.cache_mode || '使用缓存') != '不使用缓存' && steps.cache-restore.outputs.cache-matched-key != ''
+        run: |
+          # 刷新 host/tool stamp 时间戳，避免 make 把恢复进来的工具链判定为过期
+          find ./staging_dir -type d -name "stamp" -not -path "*target*" 2>/dev/null | while read -r DIR; do
+            find "$DIR" -type f -exec touch {} +
+          done
+          mkdir -p ./tmp
+          echo "1" > ./tmp/.build
+          echo "restored cache: ${{ steps.cache-restore.outputs.cache-matched-key }}"
+
+      - name: Configure
+        run: |
+          # 全部包选择都在 configs/pt1570-h10-ct.config 里（单一来源）。
+          cp configs/pt1570-h10-ct.config .config
+          if [ "${{ github.event.inputs.cache_mode || '使用缓存' }}" != "不使用缓存" ]; then
+            sed -i '/^CONFIG_DEVEL=/d; /^CONFIG_CCACHE=/d' .config
+            printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
+          fi
+          make defconfig
+          # 中文语言包（luci-i18n-*）在 luci.mk 里是 HIDDEN:=1，defconfig 会丢；这里在
+          # defconfig 之后把它们重新以 =y 补回，确保装进镜像（声明来源仍是 configs/*.config）。
+          for sym in \
+            CONFIG_PACKAGE_luci-i18n-base-zh-cn \
+            CONFIG_PACKAGE_luci-i18n-firewall-zh-cn \
+            CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn \
+            CONFIG_PACKAGE_luci-i18n-rtl9617c-pon-zh-cn \
+            CONFIG_PACKAGE_luci-i18n-rtl9617c-qos-v2-zh-cn \
+            CONFIG_PACKAGE_luci-i18n-rtl9617c-pe-zh-cn; do
+            grep -v "^${sym}=" .config > .config.tmp || true
+            mv .config.tmp .config
+            echo "${sym}=y" >> .config
+          done
+          # 确保主题仍在（防止 defconfig 因任何依赖原因丢弃）
+          for sym in CONFIG_PACKAGE_luci-theme-vantage CONFIG_PACKAGE_luci-app-vantage; do
+            grep -q "^${sym}=y" .config || { grep -v "^${sym}=" .config > .config.tmp || true; mv .config.tmp .config; echo "${sym}=y" >> .config; }
+          done
+          # luci.mk 把 Vantage 语言包定义成 HIDDEN:=1，`make defconfig` 会丢掉
+          # 它们的 CONFIG_PACKAGE_...=m；这里在 defconfig 之后把两个符号以模块
+          # （=m）补回 .config。=m 只编译出 .apk、不装进镜像，主构建即会产出它们。
+          for sym in \
+            CONFIG_PACKAGE_luci-i18n-vantage-theme-zh-cn \
+            CONFIG_PACKAGE_luci-i18n-vantage-zh-cn; do
+            grep -v "^${sym}=" .config > .config.tmp || true
+            mv .config.tmp .config
+            echo "${sym}=m" >> .config
+          done
+          # 构建时写入首启 uci-defaults：把 Vantage 设为默认主题 + zh_cn（不提交到仓库）。
+          mkdir -p target/linux/rtl9617c/base-files/etc/uci-defaults
+          cat > target/linux/rtl9617c/base-files/etc/uci-defaults/96-rtl9617c-vantage-theme <<'UCIEOF'
+          #!/bin/sh
+          # Set Vantage as the default LuCI theme on PT1570-H10-CT (first boot).
+          [ -f /etc/config/luci ] || exit 0
+          . /lib/functions.sh
+          case "$(board_name)" in
+          youhua,pt1570-h10-ct-2p5g)
+          	uci -q get luci.main >/dev/null 2>&1 || uci -q set luci.main=core
+          	uci -q set luci.main.mediaurlbase='/luci-static/vantage'
+          	uci -q set luci.main.lang='zh_cn'
+          	uci -q commit luci
+          	;;
+          esac
+          exit 0
+          UCIEOF
+          chmod +x target/linux/rtl9617c/base-files/etc/uci-defaults/96-rtl9617c-vantage-theme
+          echo "=== target / device ==="
+          grep -E '^CONFIG_TARGET_(rtl9617c|MULTI|PER_DEVICE|DEVICE_rtl9617c)' .config | head -20
+          echo "=== key packages ==="
+          grep -E '^CONFIG_PACKAGE_(luci|luci-app-firewall|luci-theme-vantage|luci-app-vantage|wpad-mbedtls|kmod-rtw89-8852ce|kmod-rtw89-8192xbe)=' .config | head -20
+          echo "=== tools (expect =y) ==="
+          grep -E '^CONFIG_PACKAGE_(iperf3|ethtool|ip-full|tc|curl|htop|openssl-util|mtr-nojson|socat|conntrack)=' .config | tr '\n' ' '; echo
+          echo "=== platform LuCI apps (expect =y) ==="
+          grep -E '^CONFIG_PACKAGE_luci-app-rtl9617c-(pon|pe|qos-v2)(_WITH_DPI)?=' .config || echo "WARNING: platform LuCI apps (pon/pe/qos-v2) 未被选中"
+          echo "=== zh-cn packs (expect =y) ==="
+          grep -E '^CONFIG_PACKAGE_luci-i18n-.*-zh-cn=' .config || echo "WARNING: zh-cn packs 缺失"
+          echo "=== Vantage i18n (expect =m) ==="
+          grep -E '^CONFIG_PACKAGE_luci-i18n-vantage' .config || echo "WARNING: Vantage i18n 未被设为 =m"
+
+      - name: Download package sources
+        run: make download -j8 || make download -j1 V=s
+
+      - name: Clear ccache for full rebuild
+        if: github.event.inputs.cache_mode == '重新编译'
+        run: |
+          # 保留 host/tool 工具链缓存，只清空目标对象缓存强制重编
+          [ -x staging_dir/host/bin/ccache ] && staging_dir/host/bin/ccache -C || true
+
+      - name: Compile firmware
+        shell: bash
+        run: |
+          set -o pipefail
+          [ -x staging_dir/host/bin/ccache ] && staging_dir/host/bin/ccache -z || true
+          # V=s：OpenWrt 默认简洁输出会把失败原因吞掉，这里打开完整命令与报错
+          make -j"$(nproc)" V=s 2>&1 | tee build.log || {
+            {
+              echo "=== 提取的错误行 ==="
+              grep -nE "Error [0-9]+|error:|\*\*\*|No rule to make target|is missing|No space left|undefined reference|Cannot|failed" \
+                build.log | tail -120 || true
+              echo
+              echo "=== build.log 末尾 300 行 ==="
+              tail -300 build.log
+              echo
+              echo "=== bin 目录结构 ==="
+              find bin -maxdepth 4 2>/dev/null | head -80 || true
+              echo
+              echo "=== 关键 .config 行 ==="
+              grep -E "^CONFIG_TARGET_(rtl9617c|MULTI|PER_DEVICE|DEVICE_)|^CONFIG_PACKAGE_(wpad|rtl9617c|kmod-rtw89|luci-theme-argon|luci-theme-vantage|fitblk)" \
+                .config 2>/dev/null | head -40 || true
+              echo
+              echo "=== logs/ 明细（BUILD_LOG） ==="
+              find logs -name '*.txt' 2>/dev/null | head -40 || true
+            } > ci-diag.txt 2>&1
+            cat ci-diag.txt >&2
+            exit 1
+          }
+
+      - name: Build Vantage zh-cn language packs
+        shell: bash
+        run: |
+          set -uo pipefail
+          # 单包编译目标是 package/<目录>/compile；Configure 已把两个隐藏语言包补成 =m，
+          # 主构建通常已产出 .apk；这里再显式 compile 一次作为兜底，确保 .apk 归档。
+          make -j"$(nproc)" package/luci-theme-vantage/compile \
+                             package/luci-app-vantage/compile V=s 2>&1 | tail -40 || true
+
+          mkdir -p output
+          found=0
+          while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            cp -v "$p" output/
+            found=$((found + 1))
+          done < <(find bin -type f \
+                     \( -name 'luci-i18n-vantage*.apk' -o -name 'luci-i18n-vantage*.ipk' \) 2>/dev/null)
+
+          # 兜底：.apk 里装的就是两个 .lmo，主构建一定已经把 host 的 po2lmo
+          # 编出来了，直接用它从 .po 生成（内容与 .apk 一致）。
+          if [ "$found" -eq 0 ]; then
+            echo "no .apk produced by the package targets, falling back to po2lmo"
+            PO2LMO=""
+            for cand in staging_dir/host/bin/po2lmo \
+                        staging_dir/hostpkg/bin/po2lmo \
+                        "$(command -v po2lmo 2>/dev/null || true)"; do
+              if [ -n "$cand" ] && [ -x "$cand" ]; then PO2LMO="$cand"; break; fi
+            done
+            if [ -z "$PO2LMO" ]; then
+              echo "ERROR: po2lmo 不可用，语言包无法生成" >&2
+              exit 1
+            fi
+            "$PO2LMO" package/luci-theme-vantage/po/zh_Hans/vantage-theme.po \
+                      output/vantage-theme.zh-cn.lmo
+            "$PO2LMO" package/luci-app-vantage/po/zh_Hans/vantage.po \
+                      output/vantage.zh-cn.lmo
+          fi
+
+          echo "=== language packs ==="
+          ls -l output/ | grep -Ei 'lmo|\.apk' || {
+            echo "ERROR: 语言包没有产出" >&2
+            exit 1
+          }
+
+      - name: Save build cache
+        if: always() && (github.event.inputs.cache_mode || '使用缓存') != '不使用缓存' && steps.cache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .ccache
+            staging_dir/host*
+            staging_dir/tool*
+          key: ${{ steps.cache-meta.outputs.key }}
+
+      - name: Show ccache statistics
+        if: always() && (github.event.inputs.cache_mode || '使用缓存') != '不使用缓存'
+        run: |
+          [ -x staging_dir/host/bin/ccache ] && staging_dir/host/bin/ccache -s || true
+
+      - name: Collect firmware
+        id: collect
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          if [ ! -d bin/targets/rtl9617c/generic ]; then
+            echo "ERROR: bin/targets/rtl9617c/generic 不存在 —— 镜像阶段没有产出任何文件" >&2
+            echo "=== bin 目录结构（用于判断编译停在哪一步） ===" >&2
+            find bin -maxdepth 4 2>/dev/null | head -60 >&2 || true
+            echo "=== build.log 末尾 200 行 ===" >&2
+            tail -200 build.log 2>/dev/null >&2 || true
+            exit 1
+          fi
+          shopt -s nullglob
+          find bin/targets/rtl9617c/generic/ -maxdepth 1 -type f \
+            \( -name '*youhua_pt1570_h10_ct_2p5g*sysupgrade.itb' -o \
+               -name '*youhua_pt1570_h10_ct_2p5g*recovery.itb' -o \
+               -name 'profiles.json' -o -name '*.manifest' \) \
+            -exec cp {} output/ \;
+          STAMP="$(TZ=Asia/Shanghai date +'%y.%m.%d-%H.%M.%S')"
+          cd output
+          for f in *.itb; do
+            [ -f "$f" ] || continue
+            case "$f" in
+              *initramfs-recovery*) mv -v "$f" "immortalwrt-rtl9617c-pt1570-h10-ct-recovery-${STAMP}.itb" ;;
+              *sysupgrade*) mv -v "$f" "immortalwrt-rtl9617c-pt1570-h10-ct-sysupgrade-${STAMP}.itb" ;;
+            esac
+          done
+          cd ..
+          sha256sum output/* > output/SHA256SUMS
+          echo "stamp=${STAMP}" >> "$GITHUB_OUTPUT"
+          echo "=== firmware artifacts ==="
+          ls -lh output/
+          {
+            echo "### PT1570-H10-CT firmware ${STAMP}"
+            echo '```'
+            ls -lh output/
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-rtl9617c-pt1570-h10-ct-${{ steps.collect.outputs.stamp }}
+          path: output/*
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'workflow_dispatch' && inputs.upload_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="v${{ steps.collect.outputs.stamp }}"
+          gh release create "$TAG" output/* \
+            --title "ImmortalWrt PT1570-H10-CT 2.5G (${TAG})" \
+            --notes "手动构建：${GITHUB_SHA}" \
+            --latest
+
+      # 失败时把构建日志推到 ci-logs 分支（公开可读，无需登录即可 curl）。
+      - name: Publish build log on failure
+        if: failure()
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -f build.log ]; then
+            echo "no build.log to publish (失败发生在编译步骤之前)"
+            exit 0
+          fi
+          LOGDIR="$RUNNER_TEMP/ci-logs"
+          rm -rf "$LOGDIR" && mkdir -p "$LOGDIR"
+          printf 'run=%s\nsha=%s\nref=%s\nevent=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_SHA" "$GITHUB_REF_NAME" "$GITHUB_EVENT_NAME" > "$LOGDIR/meta.txt"
+          cp build.log "$LOGDIR/" 2>/dev/null || true
+          cp ci-diag.txt "$LOGDIR/" 2>/dev/null || true
+          tar czf "$LOGDIR/logs.tar.gz" logs 2>/dev/null || true
+          cp .config "$LOGDIR/config.txt" 2>/dev/null || true
+          cd "$LOGDIR"
+          git init -q --object-format=sha256 -b ci-logs
+          git add -A
+          git -c user.name="ci" -c user.email="ci@users.noreply.github.com" \
+            commit -qm "ci: build log for run ${GITHUB_RUN_ID}"
+          git push -f \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" ci-logs
+          echo "日志已发布：https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/ci-logs/build.log"
+
+  cache-rollover:
+    name: Roll build cache generations
+    needs: build
+    if: always() && needs.build.result == 'success' && (github.event.inputs.cache_mode || '使用缓存') != '不使用缓存'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    concurrency:
+      group: pt1570-h10-ct-cache-rollover-${{ github.ref }}-${{ needs.build.outputs.cache_prefix }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Roll build cache
+        env:
+          BUILD_CACHE_PREFIX: ${{ needs.build.outputs.cache_prefix }}
+          BUILD_CACHE_KEY: ${{ needs.build.outputs.cache_key }}
+        run: |
+          set -euo pipefail
+
+          # 只有当前 key 已成功写入时才轮转，避免旧缓存已删而新缓存未存
+          CURRENT=$(gh cache list --repo "$GH_REPO" --key "$BUILD_CACHE_KEY" \
+            --ref "$GITHUB_REF" --limit 100 --json key --jq '.[].key')
+
+          if ! grep -qxF "$BUILD_CACHE_KEY" <<< "$CURRENT"; then
+            echo "skip cache rollover: current cache is not available yet"
+            exit 0
+          fi
+
+          gh cache list --repo "$GH_REPO" --key "$BUILD_CACHE_PREFIX-" \
+            --ref "$GITHUB_REF" --limit 100 --json id,key \
+            --jq '.[] | [.id, .key] | @tsv' |
+            while IFS=$'\t' read -r CACHE_ID CACHE_KEY; do
+              [ -n "$CACHE_ID" ] || continue
+              [ "$CACHE_KEY" = "$BUILD_CACHE_KEY" ] && continue
+              gh cache delete "$CACHE_ID" --repo "$GH_REPO" ||
+                echo "warning: failed to delete cache $CACHE_ID ($CACHE_KEY)"
+            done
+
+          echo "cache rollover done, kept: $BUILD_CACHE_KEY"
