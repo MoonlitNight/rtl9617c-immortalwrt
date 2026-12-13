@@ -109,9 +109,9 @@ jobs:
               asciidoc autoconf automake autopoint binutils bison build-essential \
               bzip2 ccache clang cmake cpio curl device-tree-compiler dwarves flex gawk \
               gettext git g++-multilib gcc-multilib gperf help2man intltool \
-              libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+              libclang-dev libelf-dev libglib2.0-dev libgmp3-dev libbpf-dev libltdl-dev libmpc-dev \
               libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
-              libtool libyaml-dev lld llvm ninja-build p7zip-full pahole patch pkgconf \
+              libtool libyaml-dev lld llvm ninja-build p7zip-full pahole patch perl pkgconf \
               python3 python3-docutils python3-pip python3-ply python3-pyelftools \
               qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
               uglifyjs unzip wget xmlto xxd zlib1g-dev zstd && exit 0
@@ -134,8 +134,42 @@ jobs:
 
       - name: Update and install feeds
         run: |
+          # daeuniverse 源只在构建时追加，不改仓库默认的 feeds.conf.default。
+          [ -f feeds.conf ] || cp feeds.conf.default feeds.conf
+          echo "src-git daeuniverse https://github.com/daeuniverse/openwrt-packages.git;main" >> feeds.conf
           ./scripts/feeds update -a
+          # daeuniverse ships its own "dae"/"luci-app-dae", which collide with
+          # feeds/packages/net/dae and feeds/luci; drop them, we only build honk.
+          rm -rf feeds/daeuniverse/dae feeds/daeuniverse/luci-app-dae
+          # honk sources are not in the feed repo; check out the tag it packages.
+          rm -rf feeds/daeuniverse/honk/src
+          git clone --depth 1 --branch v0.1.0-beta.7 \
+            https://github.com/daeuniverse/honk feeds/daeuniverse/honk/src
           ./scripts/feeds install -a
+
+      - name: Install bpf-linker and prebuild honk eBPF object
+        run: |
+          set -euo pipefail
+          # Rust toolchains are read from honk's own rust-toolchain.toml files
+          # (no version pinned in this repo).
+          HONK=feeds/daeuniverse/honk/src
+          STABLE="$(grep -oP '^channel\s*=\s*"\K[^"]+' "$HONK/rust-toolchain.toml")"
+          EBPF="$(grep -oP '^channel\s*=\s*"\K[^"]+' "$HONK/crates/honk-ebpf/rust-toolchain.toml")"
+          rustup toolchain install "$STABLE" --profile minimal \
+            --component rustfmt --component clippy
+          rustup target add --toolchain "$STABLE" aarch64-unknown-linux-musl
+          rustup toolchain install "$EBPF" --profile minimal \
+            --component rust-src --component llvm-tools
+          . feeds/daeuniverse/honk/src/.github/ci/pins.env
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 \
+            -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "${BPF_LINKER_SHA256}  $RUNNER_TEMP/bpf-linker.tar.zst" | sha256sum -c -
+          zstd -dc "$RUNNER_TEMP/bpf-linker.tar.zst" | tar -xf - -C "$HOME/.cargo/bin"
+          bpf-linker --version
+          # Prebuild the target-independent eBPF object on the host.
+          ( cd "$HONK/crates/honk-ebpf" && \
+            cargo +"$EBPF" build --release -Zbuild-std=core --target bpfel-unknown-none )
 
       # Vantage 主题不在 immortalwrt/luci 里：从上游 monorepo 提取两个包到 package/。
       - name: Fetch Vantage theme
